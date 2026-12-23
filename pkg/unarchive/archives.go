@@ -2,6 +2,7 @@ package unarchive
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -133,6 +134,22 @@ func (h *handler) handleDir(dstPath string, f archives.FileInfo) error {
 	return nil
 }
 
+// appleDoubleMagic is the 4-byte magic number at the start of an AppleDouble
+// file (RFC 1740), which macOS tar writes as "._<name>" entries to store
+// extended attributes.
+const appleDoubleMagic = "\x00\x05\x16\x07"
+
+// isAppleDoubleCandidate reports whether f is a tar regular file whose basename
+// matches the AppleDouble naming convention ("._<name>").
+func isAppleDoubleCandidate(dstPath string, f archives.FileInfo) bool {
+	th, ok := f.Header.(*tar.Header)
+	if !ok || (th.Typeflag != tar.TypeReg && th.Typeflag != tar.TypeRegA) {
+		return false
+	}
+	base := filepath.Base(dstPath)
+	return strings.HasPrefix(base, "._") && len(base) > len("._")
+}
+
 func (h *handler) handleRegularFile(dstPath string, f archives.FileInfo) error {
 	// Refuse to write through an escaping symlink planted at dstPath itself. An
 	// archive can create "pwn -> /outside" and then a regular file entry "pwn";
@@ -148,6 +165,21 @@ func (h *handler) handleRegularFile(dstPath string, f archives.FileInfo) error {
 	}
 	defer reader.Close()
 
+	var src io.Reader = reader
+	if isAppleDoubleCandidate(dstPath, f) {
+		var magic [len(appleDoubleMagic)]byte
+		n, err := io.ReadFull(reader, magic[:])
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			slogerr.WithError(h.logger, err).Warn("read a file header")
+			return nil
+		}
+		if n == len(appleDoubleMagic) && string(magic[:]) == appleDoubleMagic {
+			h.logger.Debug("skip an AppleDouble entry", "file_name", f.NameInArchive)
+			return nil
+		}
+		src = io.MultiReader(bytes.NewReader(magic[:n]), reader)
+	}
+
 	dstFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY, f.Mode())
 	if err != nil {
 		slogerr.WithError(h.logger, err).Warn("create a file")
@@ -155,7 +187,7 @@ func (h *handler) handleRegularFile(dstPath string, f archives.FileInfo) error {
 	}
 	defer dstFile.Close()
 
-	if _, err := io.Copy(dstFile, reader); err != nil {
+	if _, err := io.Copy(dstFile, src); err != nil {
 		slogerr.WithError(h.logger, err).Warn("copy a file")
 	}
 	return nil

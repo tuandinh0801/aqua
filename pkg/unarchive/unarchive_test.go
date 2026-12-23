@@ -1429,3 +1429,58 @@ func TestUnarchiver_Unarchive_nulName(t *testing.T) {
 		t.Fatalf("unexpected content: %q", got)
 	}
 }
+
+// TestUnarchiver_Unarchive_appleDouble verifies that AppleDouble metadata
+// entries ("._<name>" regular files carrying the RFC 1740 magic header
+// 0x00051607) in tar archives are skipped, while non-AppleDouble entries with
+// "._" prefixes are still extracted normally.
+// See https://github.com/aquaproj/aqua/issues/5716
+func TestUnarchiver_Unarchive_appleDouble(t *testing.T) {
+	t.Parallel()
+	const appleDoublePayload = "\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        "
+	dest := t.TempDir()
+	if err := unarchiveTarGz(t, dest,
+		fileEntry("._tool", appleDoublePayload),
+		fileEntry("tool", "OK"),
+		fileEntry("app.app/Contents/._Info.plist", appleDoublePayload),
+		fileEntry("app.app/Contents/Info.plist", "<plist/>"),
+		fileEntry("._notes.txt", "hello"),
+		fileEntry("._short", "hi"),
+		fileEntry("._empty", ""),
+		fileEntry("._", appleDoublePayload),
+		dirEntry("._dir/"),
+		symlinkEntry("._link", "tool"),
+	); err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+
+	for _, skipped := range []string{"._tool", filepath.Join("app.app", "Contents", "._Info.plist")} {
+		if _, err := os.Lstat(filepath.Join(dest, skipped)); !os.IsNotExist(err) {
+			t.Fatalf("AppleDouble entry %q must be skipped, got err=%v", skipped, err)
+		}
+	}
+
+	for path, want := range map[string]string{
+		"tool": "OK",
+		filepath.Join("app.app", "Contents", "Info.plist"): "<plist/>",
+		"._notes.txt": "hello",
+		"._short":     "hi",
+		"._empty":     "",
+		"._":          appleDoublePayload,
+	} {
+		got, err := os.ReadFile(filepath.Join(dest, path))
+		if err != nil {
+			t.Fatalf("expected %q to be extracted: %v", path, err)
+		}
+		if string(got) != want {
+			t.Fatalf("file %q content = %q, want %q", path, got, want)
+		}
+	}
+
+	if fi, err := os.Lstat(filepath.Join(dest, "._dir")); err != nil || !fi.IsDir() {
+		t.Fatalf("expected ._dir to be created as a directory, got fi=%v err=%v", fi, err)
+	}
+	if target, err := os.Readlink(filepath.Join(dest, "._link")); err != nil || target != "tool" {
+		t.Fatalf("expected ._link -> tool, got target=%q err=%v", target, err)
+	}
+}
